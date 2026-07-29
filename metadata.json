@@ -1,0 +1,6 @@
+{
+  "name": "Hi Mama",
+  "description": "100% Offline Android Voice Assistant continuously listening for the wake word Hi Mama with device controls, offline AI chat, calls, SMS, music player, alarms, notes, and Material 3 design.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
