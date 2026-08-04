@@ -1,104 +1,45 @@
+cat << 'EOF' > install_vnc_xfce.sh
 #!/bin/bash
-# ==============================================================================
-# Script Name: install_vnc_xfce.sh
-# Description: Automated VNC + XFCE Setup for RHEL 8.6
-# Usage:       sudo ./install_vnc_xfce.sh <username> <password> <display_number>
-# Example:     sudo ./install_vnc_xfce.sh root root123 1
-# ==============================================================================
-
 set -e
-
-# ------------------------------------------------------------------------------
-# 1. Validation Checks
-# ------------------------------------------------------------------------------
-if [ "$EUID" -ne 0 ]; then
-    echo "[ERROR] This script must be run as root or with sudo."
-    exit 1
-fi
 
 VNC_USER="${1:-root}"
 VNC_PASS="${2:-root123}"
 DISPLAY_NUM="${3:-1}"
-
 VNC_PORT=$((5900 + DISPLAY_NUM))
 USER_HOME=$(eval echo "~$VNC_USER")
 
-echo "=================================================="
-echo " Starting VNC + XFCE Automated Setup for RHEL 8.6"
-echo " Target User:    $VNC_USER"
-echo " Display Number: :$DISPLAY_NUM (Port $VNC_PORT)"
-echo " Home Dir:       $USER_HOME"
-echo "=================================================="
+echo "--> Installing XFCE and TigerVNC..."
+dnf groupinstall -y "Xfce" --nobest --skip-broken || dnf groupinstall -y "Server with GUI"
+dnf install -y tigervnc-server dbus-x11 --nobest --skip-broken
 
-# ------------------------------------------------------------------------------
-# 2. Enable EPEL Repository & Install Packages
-# ------------------------------------------------------------------------------
-echo "--> Enabling EPEL repository..."
-dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-8.noarch.rpm
-
-echo "--> Refreshing package repositories..."
-dnf check-update || true
-
-echo "--> Installing XFCE Desktop and TigerVNC Server..."
-dnf groupinstall -y "Xfce"
-dnf install -y tigervnc-server dbus-x11
-
-# ------------------------------------------------------------------------------
-# 3. Configure TigerVNC for Target User
-# ------------------------------------------------------------------------------
-echo "--> Setting up user mapping in /etc/tigervnc/vncserver.users..."
+echo "--> Configuring TigerVNC..."
 USER_MAP_FILE="/etc/tigervnc/vncserver.users"
 sed -i "/^:${DISPLAY_NUM}=/d" "$USER_MAP_FILE"
 echo ":${DISPLAY_NUM}=${VNC_USER}" >> "$USER_MAP_FILE"
 
-echo "--> Creating VNC configuration directory..."
 mkdir -p "$USER_HOME/.vnc"
-
-cat <<EOF > "$USER_HOME/.vnc/config"
+cat <<EOC > "$USER_HOME/.vnc/config"
 session=xfce
 geometry=1920x1080
 localhost=no
-EOF
+EOC
 
-# Set strict permissions on .vnc configuration
 chmod 700 "$USER_HOME/.vnc"
 chmod 600 "$USER_HOME/.vnc/config"
-chown -R "$VNC_USER:$VNC_USER" "$USER_HOME/.vnc"
 
-# ------------------------------------------------------------------------------
-# 4. Set VNC Password Non-Interactively
-# ------------------------------------------------------------------------------
-echo "--> Writing VNC password non-interactively..."
-# Note: VNC passwords strictly truncate at 8 characters
-mkdir -p "$USER_HOME/.vnc"
 echo "$VNC_PASS" | vncpasswd -f > "$USER_HOME/.vnc/passwd"
 chmod 600 "$USER_HOME/.vnc/passwd"
-chown "$VNC_USER:$VNC_USER" "$USER_HOME/.vnc/passwd"
 
-# ------------------------------------------------------------------------------
-# 5. Enable Systemd Service & Firewalld Port
-# ------------------------------------------------------------------------------
-echo "--> Enabling and starting VNC service (vncserver@:${DISPLAY_NUM}.service)..."
 systemctl daemon-reload
 systemctl enable --now vncserver@:${DISPLAY_NUM}.service
 
-echo "--> Configuring Firewall..."
 if systemctl is-active --quiet firewalld; then
     firewall-cmd --permanent --add-port=${VNC_PORT}/tcp
     firewall-cmd --reload
-    echo "Opened port ${VNC_PORT}/tcp in firewalld."
-else
-    echo "[INFO] Firewalld is not active. Skipping firewall rules."
 fi
 
-# ------------------------------------------------------------------------------
-# 6. Final Summary
-# ------------------------------------------------------------------------------
-echo "=================================================="
-echo " VNC Setup Completed Successfully!"
-echo "=================================================="
-echo " Connect to:         <your-server-ip>:${VNC_PORT} (or <ip>:${DISPLAY_NUM})"
-echo " Username:           $VNC_USER"
-echo " Service Status:     systemctl status vncserver@:${DISPLAY_NUM}.service"
-echo " Config File:        $USER_HOME/.vnc/config"
-echo "=================================================="
+echo "Done! Connect to <server-ip>:${VNC_PORT}"
+EOF
+
+chmod +x install_vnc_xfce.sh
+./install_vnc_xfce.sh root root123 1
