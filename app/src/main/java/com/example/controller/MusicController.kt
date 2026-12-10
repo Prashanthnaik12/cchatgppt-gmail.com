@@ -124,7 +124,7 @@ class MusicController(private val context: Context) {
         )
         val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
         val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        val pct = (current * 100) / max
+        val pct = if (max > 0) (current * 100) / max else 0
         return "Volume increased to $pct percent"
     }
 
@@ -136,7 +136,7 @@ class MusicController(private val context: Context) {
         )
         val current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
         val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        val pct = (current * 100) / max
+        val pct = if (max > 0) (current * 100) / max else 0
         return "Volume decreased to $pct percent"
     }
 
@@ -163,6 +163,16 @@ class MusicController(private val context: Context) {
             } else false
         } catch (e: Exception) {
             false
+        }
+    }
+
+    fun release() {
+        try {
+            mediaPlayer?.release()
+        } catch (e: Exception) {
+            e.printStackTrace()
+        } finally {
+            mediaPlayer = null
         }
     }
 }

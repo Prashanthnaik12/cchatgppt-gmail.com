@@ -75,6 +75,9 @@ interface ShortcutDao {
     @Query("SELECT * FROM voice_shortcuts WHERE isEnabled = 1")
     fun getEnabledShortcuts(): Flow<List<VoiceShortcutEntity>>
 
+    @Query("SELECT * FROM voice_shortcuts WHERE isEnabled = 1")
+    suspend fun getEnabledShortcutsList(): List<VoiceShortcutEntity>
+
     @Query("SELECT * FROM voice_shortcuts ORDER BY id DESC")
     fun getAllShortcuts(): Flow<List<VoiceShortcutEntity>>
 

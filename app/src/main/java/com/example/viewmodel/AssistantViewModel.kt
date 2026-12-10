@@ -1,11 +1,14 @@
 package com.example.viewmodel
 
+import android.Manifest
 import android.app.Application
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.model.AssistantState
@@ -16,12 +19,15 @@ import com.example.data.model.VoiceShortcutEntity
 import com.example.data.repository.AssistantRepository
 import com.example.engine.CommandExecutionResult
 import com.example.engine.VoiceCommandParser
+import com.example.service.AndroidSpeechRecognizerManager
 import com.example.service.TextToSpeechManager
+import com.example.service.VoiceAssistantService
 import com.example.service.vosk.ModelDownloadState
 import com.example.service.vosk.VoskEngineState
 import com.example.service.vosk.VoskModelInfo
 import com.example.service.vosk.VoskModelManager
 import com.example.service.vosk.VoskSpeechManager
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -35,6 +41,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     private val repository = AssistantRepository(application)
     private val parser = VoiceCommandParser(application, repository)
     private val ttsManager = TextToSpeechManager(application)
+    private val androidSpeechManager = AndroidSpeechRecognizerManager(application)
 
     val voskModelManager = VoskModelManager(application)
     val voskSpeechManager = VoskSpeechManager(application, voskModelManager)
@@ -59,58 +66,104 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     private val _currentSpokenText = MutableStateFlow("")
     val currentSpokenText: StateFlow<String> = _currentSpokenText.asStateFlow()
 
+    private val _statusNotice = MutableStateFlow<String?>(null)
+    val statusNotice: StateFlow<String?> = _statusNotice.asStateFlow()
+
     private val _lastResult = MutableStateFlow<CommandExecutionResult?>(null)
     val lastResult: StateFlow<CommandExecutionResult?> = _lastResult.asStateFlow()
 
     private val _audioAmplitude = MutableStateFlow(0f)
     val audioAmplitude: StateFlow<Float> = _audioAmplitude.asStateFlow()
 
-    private val vibrator: Vibrator by lazy {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val vibratorManager = application.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
-            vibratorManager.defaultVibrator
-        } else {
-            @Suppress("DEPRECATION")
-            application.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+    private var activeListeningJob: Job? = null
+    private var amplitudeAnimationJob: Job? = null
+    private var usingLiveRms = false
+
+    private val vibrator: Vibrator? by lazy {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vibratorManager = application.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vibratorManager?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                application.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            }
+        } catch (e: Exception) {
+            null
         }
     }
 
     init {
-        // Initialize Vosk Speech Engine with user's selected language model
+        // Safely check if the user's selected Vosk model is installed on disk before loading native library
         viewModelScope.launch {
             voskSpeechManager.initialize(userSettings.value.voskModelId)
         }
+    }
 
-        // Start amplitude animation loop
-        viewModelScope.launch {
-            while (true) {
-                when (_assistantState.value) {
-                    AssistantState.LISTENING -> {
-                        _audioAmplitude.value = (0.25f + Math.random().toFloat() * 0.75f)
+    private fun startAmplitudeAnimation(forSpeaking: Boolean) {
+        amplitudeAnimationJob?.cancel()
+        amplitudeAnimationJob = viewModelScope.launch {
+            while (_assistantState.value == AssistantState.LISTENING || _assistantState.value == AssistantState.SPEAKING) {
+                if (!usingLiveRms || forSpeaking) {
+                    _audioAmplitude.value = if (forSpeaking) {
+                        0.15f + Math.random().toFloat() * 0.45f
+                    } else {
+                        0.25f + Math.random().toFloat() * 0.55f
                     }
-                    AssistantState.SPEAKING -> {
-                        _audioAmplitude.value = (0.15f + Math.random().toFloat() * 0.5f)
-                    }
-                    AssistantState.IDLE -> {
-                        _audioAmplitude.value = (0.02f + Math.random().toFloat() * 0.08f)
-                    }
-                    else -> _audioAmplitude.value = 0f
                 }
-                delay(80)
+                delay(90)
             }
+            _audioAmplitude.value = 0f
         }
     }
 
+    private fun stopAmplitudeAnimation() {
+        amplitudeAnimationJob?.cancel()
+        amplitudeAnimationJob = null
+        _audioAmplitude.value = 0f
+    }
+
+    fun hasRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            getApplication(),
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun isSystemSpeechAvailable(): Boolean = androidSpeechManager.isAvailable()
+
+    fun setStatusNotice(message: String?) {
+        _statusNotice.value = message
+    }
+
     fun triggerWakeWord() {
-        viewModelScope.launch {
+        val app = getApplication<Application>()
+        if (!hasRecordAudioPermission()) {
+            _statusNotice.value = "Microphone permission is required to listen. Please allow microphone access."
+            _assistantState.value = AssistantState.IDLE
+            return
+        }
+
+        activeListeningJob?.cancel()
+        activeListeningJob = viewModelScope.launch {
+            _statusNotice.value = null
+            ttsManager.stop()
+            voskSpeechManager.cancelListening()
+            androidSpeechManager.cancel()
+
             vibrateBriefly()
             _assistantState.value = AssistantState.WAKE_WORD_DETECTED
-            _currentSpokenText.value = "Listening for '${userSettings.value.wakeWord}' command..."
+            _currentSpokenText.value = ""
 
-            delay(600)
+            delay(300)
             _assistantState.value = AssistantState.LISTENING
 
-            if (userSettings.value.voskEnabled) {
+            // Start microphone foreground service only while actively listening
+            VoiceAssistantService.startIfPermitted(app, "Hi Mama is listening...")
+
+            val settings = userSettings.value
+            val voskStarted = if (settings.voskEnabled && voskSpeechManager.isReadyToListen()) {
+                usingLiveRms = false
                 voskSpeechManager.startListening(
                     onPartial = { partial ->
                         if (partial.isNotBlank()) {
@@ -118,9 +171,46 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                     },
                     onFinal = { final ->
+                        VoiceAssistantService.stop(app)
                         if (final.isNotBlank()) {
                             processVoiceInput(final)
+                        } else {
+                            _assistantState.value = AssistantState.IDLE
                         }
+                    },
+                    onError = { errorMsg ->
+                        VoiceAssistantService.stop(app)
+                        _statusNotice.value = errorMsg
+                        _assistantState.value = AssistantState.IDLE
+                    }
+                )
+            } else {
+                false
+            }
+
+            if (!voskStarted) {
+                val modelInfo = voskModelManager.getModelInfo(settings.voskModelId)
+                val localeTag = modelInfo?.localeTag ?: "en-US"
+                usingLiveRms = true
+                androidSpeechManager.startListening(
+                    localeTag = localeTag,
+                    preferOffline = settings.offlineOnlyMode,
+                    onPartial = { partial ->
+                        _currentSpokenText.value = partial
+                    },
+                    onFinal = { final ->
+                        usingLiveRms = false
+                        VoiceAssistantService.stop(app)
+                        processVoiceInput(final)
+                    },
+                    onRmsChanged = { rms ->
+                        _audioAmplitude.value = rms
+                    },
+                    onError = { errorMsg ->
+                        usingLiveRms = false
+                        VoiceAssistantService.stop(app)
+                        _statusNotice.value = errorMsg
+                        _assistantState.value = AssistantState.IDLE
                     }
                 )
             }
@@ -131,10 +221,12 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             if (input.isBlank()) return@launch
 
+            val app = getApplication<Application>()
+            VoiceAssistantService.stop(app)
+            usingLiveRms = false
+            _statusNotice.value = null
             _currentSpokenText.value = input
             _assistantState.value = AssistantState.PROCESSING
-
-            delay(400) // Realistic offline NLU processing delay
 
             val result = parser.parseAndExecute(input)
             _lastResult.value = result
@@ -148,16 +240,20 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 isSuccess = result.isSuccess
             )
 
-            // TTS Spoken feedback
+            // TTS Spoken feedback (guaranteed to reset to IDLE even if TTS is unavailable)
             if (userSettings.value.voiceFeedbackEnabled && result.spokenResponse.isNotBlank()) {
                 _assistantState.value = AssistantState.SPEAKING
+                val localeTag = voskModelManager.getModelInfo(userSettings.value.voskModelId)?.localeTag ?: "en-US"
+                ttsManager.setLanguage(localeTag)
                 ttsManager.setSpeechRateAndPitch(
                     userSettings.value.voiceSpeed,
                     userSettings.value.voicePitch
                 )
                 ttsManager.speak(result.spokenResponse) {
                     viewModelScope.launch {
-                        _assistantState.value = AssistantState.IDLE
+                        if (_assistantState.value == AssistantState.SPEAKING) {
+                            _assistantState.value = AssistantState.IDLE
+                        }
                     }
                 }
             } else {
@@ -170,17 +266,27 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         val text = _lastResult.value?.spokenResponse ?: return
         if (text.isNotBlank()) {
             _assistantState.value = AssistantState.SPEAKING
+            ttsManager.setSpeechRateAndPitch(
+                userSettings.value.voiceSpeed,
+                userSettings.value.voicePitch
+            )
             ttsManager.speak(text) {
                 viewModelScope.launch {
-                    _assistantState.value = AssistantState.IDLE
+                    if (_assistantState.value == AssistantState.SPEAKING) {
+                        _assistantState.value = AssistantState.IDLE
+                    }
                 }
             }
         }
     }
 
     fun cancelListening() {
+        activeListeningJob?.cancel()
+        usingLiveRms = false
         ttsManager.stop()
         voskSpeechManager.cancelListening()
+        androidSpeechManager.cancel()
+        VoiceAssistantService.stop(getApplication())
         _assistantState.value = AssistantState.IDLE
         _currentSpokenText.value = ""
     }
@@ -188,7 +294,10 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     // Vosk Language Model Management
     fun downloadVoskModel(modelId: String) {
         viewModelScope.launch {
-            voskModelManager.downloadAndInstallModel(modelId)
+            val success = voskModelManager.downloadAndInstallModel(modelId)
+            if (success && userSettings.value.voskModelId == modelId) {
+                voskSpeechManager.initialize(modelId)
+            }
         }
     }
 
@@ -203,7 +312,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             voskModelManager.deleteModel(modelId)
             if (userSettings.value.voskModelId == modelId) {
-                selectVoskLanguageModel("en-us")
+                voskSpeechManager.initialize(modelId)
             }
         }
     }
@@ -254,20 +363,26 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun vibrateBriefly() {
         try {
+            val vib = vibrator ?: return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vibrator.vibrate(VibrationEffect.createOneShot(80, VibrationEffect.DEFAULT_AMPLITUDE))
+                vib.vibrate(VibrationEffect.createOneShot(60, VibrationEffect.DEFAULT_AMPLITUDE))
             } else {
                 @Suppress("DEPRECATION")
-                vibrator.vibrate(80)
+                vib.vibrate(60)
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            // Ignore vibration failures on devices/emulators without vibrator hardware
         }
     }
 
     override fun onCleared() {
         super.onCleared()
+        activeListeningJob?.cancel()
+        stopAmplitudeAnimation()
         ttsManager.shutdown()
         voskSpeechManager.release()
+        androidSpeechManager.release()
+        parser.release()
+        VoiceAssistantService.stop(getApplication())
     }
 }

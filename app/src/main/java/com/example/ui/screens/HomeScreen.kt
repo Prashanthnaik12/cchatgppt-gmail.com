@@ -1,5 +1,10 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,11 +25,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Calculate
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.FlashlightOn
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.MusicNote
@@ -53,17 +61,22 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.AssistantState
+import com.example.service.vosk.VoskEngineState
 import com.example.ui.components.GlassCard
 import com.example.ui.components.VoiceWaveformVisualizer
 import com.example.ui.theme.AccentGreen
 import com.example.ui.theme.AccentRed
+import com.example.ui.theme.AccentYellow
 import com.example.ui.theme.FrostedBg
 import com.example.ui.theme.FrostedBlue
 import com.example.ui.theme.FrostedCardBorder
@@ -81,13 +94,42 @@ fun HomeScreen(
     viewModel: AssistantViewModel,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val state by viewModel.assistantState.collectAsStateWithLifecycle()
     val spokenText by viewModel.currentSpokenText.collectAsStateWithLifecycle()
+    val statusNotice by viewModel.statusNotice.collectAsStateWithLifecycle()
     val lastResult by viewModel.lastResult.collectAsStateWithLifecycle()
     val amplitude by viewModel.audioAmplitude.collectAsStateWithLifecycle()
     val settings by viewModel.userSettings.collectAsStateWithLifecycle()
+    val voskState by viewModel.voskEngineState.collectAsStateWithLifecycle()
 
     var manualQueryInput by remember { mutableStateOf("") }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.setStatusNotice(null)
+            viewModel.triggerWakeWord()
+        } else {
+            viewModel.setStatusNotice("Microphone permission is needed for voice input. You can grant it anytime or type commands below.")
+        }
+    }
+
+    val statusBadgeText = when {
+        state == AssistantState.LISTENING -> "Listening..."
+        state == AssistantState.SPEAKING -> "Speaking..."
+        voskState is VoskEngineState.Ready && settings.voskEnabled -> "Vosk Offline"
+        voskState is VoskEngineState.LoadingModel -> "Loading Model..."
+        else -> "System STT"
+    }
+
+    val statusDotColor = when {
+        state == AssistantState.LISTENING -> FrostedBlue
+        state == AssistantState.SPEAKING -> AccentGreen
+        voskState is VoskEngineState.Ready && settings.voskEnabled -> AccentGreen
+        else -> AccentYellow
+    }
 
     Box(
         modifier = modifier
@@ -119,7 +161,7 @@ fun HomeScreen(
                 .verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // 1. Header & Offline Mode Status Badge
+            // 1. Header & Active Engine Status Badge
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -134,7 +176,7 @@ fun HomeScreen(
                         )
                     )
                     Text(
-                        text = "100% Offline Voice Assistant",
+                        text = "Offline Voice Assistant",
                         style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
                     )
                 }
@@ -143,7 +185,7 @@ fun HomeScreen(
                 Surface(
                     shape = CircleShape,
                     color = FrostedSurfaceCard,
-                    border = androidx.compose.foundation.BorderStroke(1.dp, FrostedCardBorder)
+                    border = BorderStroke(1.dp, FrostedCardBorder)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -153,11 +195,11 @@ fun HomeScreen(
                             modifier = Modifier
                                 .size(8.dp)
                                 .clip(CircleShape)
-                                .background(if (state != AssistantState.IDLE) FrostedBlue else AccentGreen)
+                                .background(statusDotColor)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (state == AssistantState.LISTENING) "Listening..." else "Offline Active",
+                            text = statusBadgeText,
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontWeight = FontWeight.Bold,
                                 color = TextPrimary
@@ -179,8 +221,8 @@ fun HomeScreen(
             // 3. Status Text Banner
             Text(
                 text = when (state) {
-                    AssistantState.IDLE -> "Say '${settings.wakeWord}' or tap mic below"
-                    AssistantState.WAKE_WORD_DETECTED -> "Wake word '${settings.wakeWord}' detected!"
+                    AssistantState.IDLE -> "Tap the mic and speak your command"
+                    AssistantState.WAKE_WORD_DETECTED -> "Preparing microphone..."
                     AssistantState.LISTENING -> "Listening for voice command..."
                     AssistantState.PROCESSING -> "Processing command offline..."
                     AssistantState.SPEAKING -> "Hi Mama is responding..."
@@ -200,7 +242,6 @@ fun HomeScreen(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier.padding(vertical = 8.dp)
             ) {
-                // Outer Glow Ring
                 Box(
                     modifier = Modifier
                         .size(112.dp)
@@ -231,10 +272,18 @@ fun HomeScreen(
                         )
                         .border(1.5.dp, Color(0x66FFFFFF), CircleShape)
                         .clickable {
-                            if (state == AssistantState.LISTENING || state == AssistantState.SPEAKING) {
+                            if (state == AssistantState.LISTENING || state == AssistantState.SPEAKING || state == AssistantState.WAKE_WORD_DETECTED) {
                                 viewModel.cancelListening()
                             } else {
-                                viewModel.triggerWakeWord()
+                                val hasMic = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                                if (hasMic) {
+                                    viewModel.triggerWakeWord()
+                                } else {
+                                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
                             }
                         }
                         .testTag("floating_mic_button"),
@@ -242,10 +291,35 @@ fun HomeScreen(
                 ) {
                     Icon(
                         imageVector = if (state == AssistantState.LISTENING) Icons.Default.MicOff else Icons.Default.Mic,
-                        contentDescription = "Trigger Wake Word Microphone",
+                        contentDescription = if (state == AssistantState.LISTENING) "Stop Listening" else "Start Listening",
                         tint = Color.White,
                         modifier = Modifier.size(42.dp)
                     )
+                }
+            }
+
+            // Optional Notice Banner (e.g. permission or recognizer feedback)
+            if (!statusNotice.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                GlassCard(
+                    borderColor = AccentYellow.copy(alpha = 0.45f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("status_notice_card")
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Info,
+                            contentDescription = "Status notice",
+                            tint = AccentYellow,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = statusNotice ?: "",
+                            style = MaterialTheme.typography.bodySmall.copy(color = TextPrimary)
+                        )
+                    }
                 }
             }
 
@@ -287,7 +361,7 @@ fun HomeScreen(
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = if (res.isSuccess) AccentGreen.copy(alpha = 0.2f) else AccentRed.copy(alpha = 0.2f),
-                                    border = androidx.compose.foundation.BorderStroke(
+                                    border = BorderStroke(
                                         1.dp,
                                         if (res.isSuccess) AccentGreen else AccentRed
                                     )
@@ -328,7 +402,13 @@ fun HomeScreen(
                 Spacer(modifier = Modifier.height(16.dp))
             }
 
-            // 6. Typed Voice Fallback Test Input
+            // 6. Typed Voice Fallback Input
+            val submitManualQuery = {
+                if (manualQueryInput.isNotBlank()) {
+                    viewModel.processVoiceInput(manualQueryInput)
+                    manualQueryInput = ""
+                }
+            }
             GlassCard {
                 Column {
                     Text(
@@ -353,16 +433,13 @@ fun HomeScreen(
                                 unfocusedContainerColor = Color(0x0AFFFFFF)
                             ),
                             shape = RoundedCornerShape(12.dp),
-                            singleLine = true
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(onSend = { submitManualQuery() })
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Button(
-                            onClick = {
-                                if (manualQueryInput.isNotBlank()) {
-                                    viewModel.processVoiceInput(manualQueryInput)
-                                    manualQueryInput = ""
-                                }
-                            },
+                            onClick = submitManualQuery,
                             colors = ButtonDefaults.buttonColors(containerColor = FrostedPurple),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.testTag("send_command_button")
@@ -405,7 +482,9 @@ fun HomeScreen(
             // 8. Emergency SOS Quick Action Card
             GlassCard(
                 borderColor = AccentRed.copy(alpha = 0.5f),
-                modifier = Modifier.clickable { viewModel.processVoiceInput("Emergency SOS") }
+                modifier = Modifier
+                    .clickable { viewModel.processVoiceInput("Emergency SOS") }
+                    .testTag("emergency_sos_card")
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
@@ -431,7 +510,7 @@ fun HomeScreen(
                             )
                         )
                         Text(
-                            text = "Tap or say 'Emergency' to immediately trigger emergency call protocol",
+                            text = "Tap or say 'Emergency' to immediately call your emergency contact",
                             style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
                         )
                     }
@@ -452,11 +531,11 @@ fun QuickCommandPill(
     Surface(
         shape = CircleShape,
         color = FrostedSurfaceCard,
-        border = androidx.compose.foundation.BorderStroke(1.dp, FrostedCardBorder),
+        border = BorderStroke(1.dp, FrostedCardBorder),
         modifier = Modifier.clickable { onClick() }
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
@@ -476,4 +555,3 @@ fun QuickCommandPill(
         }
     }
 }
-

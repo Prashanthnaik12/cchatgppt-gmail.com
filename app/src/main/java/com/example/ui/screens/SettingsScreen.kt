@@ -1,7 +1,11 @@
 package com.example.ui.screens
 
-import android.content.Intent
-import android.provider.Settings
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -20,11 +24,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Accessibility
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -41,6 +45,9 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,8 +59,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.service.vosk.ModelDownloadState
+import com.example.service.vosk.VoskEngineState
 import com.example.service.vosk.VoskModelInfo
 import com.example.ui.components.GlassCard
 import com.example.ui.theme.AccentGreen
@@ -67,6 +76,7 @@ import com.example.ui.theme.FrostedSurfaceCard
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.viewmodel.AssistantViewModel
+import java.util.Locale
 
 @Composable
 fun SettingsScreen(
@@ -76,7 +86,27 @@ fun SettingsScreen(
     val context = LocalContext.current
     val settings by viewModel.userSettings.collectAsStateWithLifecycle()
     val downloadStates by viewModel.voskDownloadStates.collectAsStateWithLifecycle()
+    val voskEngineState by viewModel.voskEngineState.collectAsStateWithLifecycle()
     val availableModels = viewModel.availableVoskModels
+
+    var permissionRefreshTick by remember { mutableIntStateOf(0) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        permissionRefreshTick++
+    }
+
+    val engineBadge = when {
+        !settings.voskEnabled -> Triple("SYSTEM STT", AccentYellow, AccentYellow.copy(alpha = 0.2f))
+        voskEngineState is VoskEngineState.Ready || voskEngineState is VoskEngineState.Listening ->
+            Triple("VOSK READY", AccentGreen, AccentGreen.copy(alpha = 0.2f))
+        voskEngineState is VoskEngineState.LoadingModel ->
+            Triple("LOADING...", FrostedBlue, FrostedBlue.copy(alpha = 0.2f))
+        voskEngineState is VoskEngineState.Error ->
+            Triple("FALLBACK STT", AccentRed, AccentRed.copy(alpha = 0.2f))
+        else ->
+            Triple("SYSTEM STT", AccentYellow, AccentYellow.copy(alpha = 0.2f))
+    }
 
     Box(
         modifier = modifier
@@ -153,7 +183,7 @@ fun SettingsScreen(
 
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "High-accuracy, 100% offline speech recognition powered by Alphacephei Vosk neural engine.",
+                        text = "Download an offline Vosk acoustic model below for 100% local recognition, or use Android's built-in speech recognizer automatically.",
                         style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
                     )
 
@@ -163,7 +193,7 @@ fun SettingsScreen(
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = Color(0x152563EB),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, FrostedBlue.copy(alpha = 0.3f)),
+                        border = BorderStroke(1.dp, FrostedBlue.copy(alpha = 0.3f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
@@ -171,9 +201,9 @@ fun SettingsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "ACTIVE STT LANGUAGE MODEL",
+                                    text = "SELECTED LANGUAGE MODEL",
                                     style = MaterialTheme.typography.labelSmall.copy(color = TextSecondary, fontSize = 10.sp)
                                 )
                                 val activeModelInfo = availableModels.find { it.id == settings.voskModelId }
@@ -182,19 +212,25 @@ fun SettingsScreen(
                                     style = MaterialTheme.typography.titleMedium.copy(color = TextPrimary, fontWeight = FontWeight.Bold)
                                 )
                                 Text(
-                                    text = activeModelInfo?.modelName ?: "vosk-model-small-en-us-0.15",
+                                    text = when (voskEngineState) {
+                                        is VoskEngineState.ModelNotDownloaded -> "Not downloaded — using system speech recognizer"
+                                        is VoskEngineState.Error -> (voskEngineState as VoskEngineState.Error).message
+                                        else -> activeModelInfo?.modelName ?: "vosk-model-small-en-us-0.15"
+                                    },
                                     style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary, fontSize = 11.sp)
                                 )
                             }
 
+                            Spacer(modifier = Modifier.width(8.dp))
+
                             Surface(
                                 shape = CircleShape,
-                                color = AccentGreen.copy(alpha = 0.2f),
-                                border = androidx.compose.foundation.BorderStroke(1.dp, AccentGreen)
+                                color = engineBadge.third,
+                                border = BorderStroke(1.dp, engineBadge.second)
                             ) {
                                 Text(
-                                    text = "READY",
-                                    style = MaterialTheme.typography.labelSmall.copy(color = AccentGreen, fontWeight = FontWeight.Bold),
+                                    text = engineBadge.first,
+                                    style = MaterialTheme.typography.labelSmall.copy(color = engineBadge.second, fontWeight = FontWeight.Bold),
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
                             }
@@ -203,13 +239,12 @@ fun SettingsScreen(
 
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    // Downloadable Language Models List
                     Text(
                         text = "DOWNLOADABLE LANGUAGE MODELS",
                         style = MaterialTheme.typography.labelMedium.copy(color = TextSecondary, fontWeight = FontWeight.Bold)
                     )
                     Text(
-                        text = "Download offline acoustic models for additional languages.",
+                        text = "Download offline acoustic models (requires internet once during download).",
                         style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary, fontSize = 11.sp),
                         modifier = Modifier.padding(bottom = 8.dp)
                     )
@@ -245,7 +280,7 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = settings.wakeWord,
                         onValueChange = { viewModel.updateSettings(settings.copy(wakeWord = it)) },
-                        label = { Text("Offline Wake Word", color = TextSecondary) },
+                        label = { Text("Assistant Name / Trigger Label", color = TextSecondary) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("wake_word_input"),
@@ -293,7 +328,7 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text("Spoken Voice Feedback", fontWeight = FontWeight.SemiBold, color = TextPrimary)
                             Text("Speak offline responses using TTS", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                         }
@@ -307,7 +342,7 @@ fun SettingsScreen(
 
                     if (settings.voiceFeedbackEnabled) {
                         Spacer(modifier = Modifier.height(12.dp))
-                        Text("Voice Speed: ${String.format("%.1f", settings.voiceSpeed)}x", color = TextPrimary)
+                        Text("Voice Speed: ${String.format(Locale.US, "%.1f", settings.voiceSpeed)}x", color = TextPrimary)
                         Slider(
                             value = settings.voiceSpeed,
                             onValueChange = { viewModel.updateSettings(settings.copy(voiceSpeed = it)) },
@@ -316,7 +351,7 @@ fun SettingsScreen(
                         )
 
                         Spacer(modifier = Modifier.height(8.dp))
-                        Text("Voice Pitch: ${String.format("%.1f", settings.voicePitch)}x", color = TextPrimary)
+                        Text("Voice Pitch: ${String.format(Locale.US, "%.1f", settings.voicePitch)}x", color = TextPrimary)
                         Slider(
                             value = settings.voicePitch,
                             onValueChange = { viewModel.updateSettings(settings.copy(voicePitch = it)) },
@@ -343,9 +378,9 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
-                            Text("100% Offline Mode Only", fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                            Text("Block cloud tracking & network requests", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Prefer Offline Recognition", fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                            Text("Request offline speech processing when available", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                         }
                         Switch(
                             checked = settings.offlineOnlyMode,
@@ -361,9 +396,9 @@ fun SettingsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
-                            Text("Auto Start on Device Boot", fontWeight = FontWeight.SemiBold, color = TextPrimary)
-                            Text("Launch listener when phone powers on", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Ready Notification on Boot", fontWeight = FontWeight.SemiBold, color = TextPrimary)
+                            Text("Show quick-launch notification after device restarts", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                         }
                         Switch(
                             checked = settings.autoStartOnBoot,
@@ -422,42 +457,87 @@ fun SettingsScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // 6. Optional Services & Permissions Guide
+            // 6. Permissions Status Card
             GlassCard {
                 Column {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Accessibility, contentDescription = "Accessibility", tint = AccentYellow)
+                        Icon(Icons.Default.Security, contentDescription = "Permissions", tint = FrostedBlue)
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "OPTIONAL ACCESSIBILITY SERVICE",
-                            style = MaterialTheme.typography.labelMedium.copy(color = AccentYellow, fontWeight = FontWeight.Bold)
+                            text = "DEVICE PERMISSIONS",
+                            style = MaterialTheme.typography.labelMedium.copy(color = FrostedBlue, fontWeight = FontWeight.Bold)
                         )
                     }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "Enable Accessibility Service to allow Hi Mama to perform hands-free device actions like clicking buttons or answering calls automatically.",
-                        style = MaterialTheme.typography.bodySmall.copy(color = TextSecondary)
-                    )
                     Spacer(modifier = Modifier.height(10.dp))
-                    Button(
-                        onClick = {
-                            try {
-                                val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-                                context.startActivity(intent)
-                            } catch (e: Exception) {
-                                e.printStackTrace()
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = FrostedSurfaceCard),
-                        shape = RoundedCornerShape(12.dp),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, FrostedCardBorder)
-                    ) {
-                        Text("Open Accessibility Settings", color = TextPrimary)
+
+                    // Read permissionRefreshTick so rows recompose after user grants a permission
+                    @Suppress("UNUSED_EXPRESSION")
+                    permissionRefreshTick
+
+                    PermissionRow(
+                        label = "Microphone (Voice Commands)",
+                        granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
+                        onGrant = { permissionLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+                    )
+                    PermissionRow(
+                        label = "Contacts (Voice Calling)",
+                        granted = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED,
+                        onGrant = { permissionLauncher.launch(Manifest.permission.READ_CONTACTS) }
+                    )
+                    PermissionRow(
+                        label = "Phone Calls (Direct Dial)",
+                        granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED,
+                        onGrant = { permissionLauncher.launch(Manifest.permission.CALL_PHONE) }
+                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        PermissionRow(
+                            label = "Notifications (Listening Status)",
+                            granted = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED,
+                            onGrant = { permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                        )
                     }
                 }
             }
 
             Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun PermissionRow(
+    label: String,
+    granted: Boolean,
+    onGrant: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall.copy(color = TextPrimary),
+            modifier = Modifier.weight(1f)
+        )
+        if (granted) {
+            Text(
+                text = "Granted",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    color = AccentGreen,
+                    fontWeight = FontWeight.Bold
+                )
+            )
+        } else {
+            Button(
+                onClick = onGrant,
+                colors = ButtonDefaults.buttonColors(containerColor = FrostedPurple),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text("Grant", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
         }
     }
 }
@@ -474,7 +554,7 @@ fun VoskModelItemCard(
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = if (isSelected) Color(0x202563EB) else FrostedSurfaceCard,
-        border = androidx.compose.foundation.BorderStroke(
+        border = BorderStroke(
             1.dp,
             if (isSelected) FrostedBlue else FrostedCardBorder
         ),
@@ -488,7 +568,10 @@ fun VoskModelItemCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
                     Text(text = model.flagEmoji, fontSize = 20.sp)
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
@@ -518,45 +601,65 @@ fun VoskModelItemCard(
                     }
                 }
 
-                when {
-                    isSelected -> {
-                        Surface(
-                            shape = CircleShape,
-                            color = FrostedBlue.copy(alpha = 0.2f),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, FrostedBlue)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.CheckCircle,
-                                    contentDescription = "Active Model",
-                                    tint = FrostedBlue,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "Active",
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        color = FrostedBlue,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                )
-                            }
-                        }
+                Spacer(modifier = Modifier.width(8.dp))
+
+                when (downloadState) {
+                    is ModelDownloadState.Downloading -> {
+                        Text(
+                            text = "${downloadState.progressPercent}%",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                color = FrostedBlue,
+                                fontWeight = FontWeight.Bold
+                            )
+                        )
                     }
-                    downloadState is ModelDownloadState.Installed -> {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Button(
-                                onClick = onSelect,
-                                colors = ButtonDefaults.buttonColors(containerColor = FrostedPurple),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier.testTag("select_model_${model.id}")
-                            ) {
-                                Text("Select", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    is ModelDownloadState.Installed -> {
+                        if (isSelected) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = FrostedBlue.copy(alpha = 0.2f),
+                                    border = BorderStroke(1.dp, FrostedBlue)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.CheckCircle,
+                                            contentDescription = "Active Model",
+                                            tint = FrostedBlue,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "Active",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                color = FrostedBlue,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = onDelete) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "Delete model",
+                                        tint = AccentRed.copy(alpha = 0.8f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
                             }
-                            if (!model.isDefault) {
+                        } else {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Button(
+                                    onClick = onSelect,
+                                    colors = ButtonDefaults.buttonColors(containerColor = FrostedPurple),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.testTag("select_model_${model.id}")
+                                ) {
+                                    Text("Select", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
                                 Spacer(modifier = Modifier.width(4.dp))
                                 IconButton(onClick = onDelete) {
                                     Icon(
@@ -569,20 +672,12 @@ fun VoskModelItemCard(
                             }
                         }
                     }
-                    downloadState is ModelDownloadState.Downloading -> {
-                        Text(
-                            text = "${downloadState.progressPercent}%",
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                color = FrostedBlue,
-                                fontWeight = FontWeight.Bold
-                            )
-                        )
-                    }
-                    else -> {
+                    is ModelDownloadState.Error,
+                    is ModelDownloadState.NotDownloaded -> {
                         Button(
                             onClick = onDownload,
                             colors = ButtonDefaults.buttonColors(containerColor = FrostedSurfaceCard),
-                            border = androidx.compose.foundation.BorderStroke(1.dp, FrostedBlue),
+                            border = BorderStroke(1.dp, FrostedBlue),
                             shape = RoundedCornerShape(8.dp),
                             modifier = Modifier.testTag("download_model_${model.id}")
                         ) {
@@ -593,7 +688,12 @@ fun VoskModelItemCard(
                                 modifier = Modifier.size(14.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Download", color = FrostedBlue, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = if (downloadState is ModelDownloadState.Error) "Retry" else "Download",
+                                color = FrostedBlue,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                     }
                 }
@@ -609,6 +709,12 @@ fun VoskModelItemCard(
                         .clip(RoundedCornerShape(2.dp)),
                     color = FrostedBlue,
                     trackColor = Color(0x332563EB)
+                )
+            } else if (downloadState is ModelDownloadState.Error) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = downloadState.message,
+                    style = MaterialTheme.typography.bodySmall.copy(color = AccentRed, fontSize = 11.sp)
                 )
             }
         }

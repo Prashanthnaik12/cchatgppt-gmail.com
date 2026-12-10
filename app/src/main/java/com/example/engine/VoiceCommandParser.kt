@@ -39,7 +39,9 @@ class VoiceCommandParser(
     private val cameraController = CameraController(context)
     private val alarmTimerController = AlarmTimerController(context)
 
-    suspend fun parseAndExecute(rawInput: String): CommandExecutionResult = withContext(Dispatchers.IO) {
+    suspend fun parseAndExecute(rawInput: String): CommandExecutionResult = parseInternal(rawInput, depth = 0)
+
+    private suspend fun parseInternal(rawInput: String, depth: Int): CommandExecutionResult = withContext(Dispatchers.IO) {
         val input = rawInput.lowercase().trim()
 
         if (input.isBlank()) {
@@ -51,14 +53,30 @@ class VoiceCommandParser(
             )
         }
 
+        // 0. Custom User Voice Shortcuts (with recursion guard)
+        if (depth < 2) {
+            val shortcuts = try {
+                repository.getEnabledShortcutsList()
+            } catch (e: Exception) {
+                emptyList()
+            }
+            val matchedShortcut = shortcuts.firstOrNull { shortcut ->
+                val trigger = shortcut.triggerPhrase.lowercase().trim()
+                trigger.isNotBlank() && (input == trigger || input.contains(trigger))
+            }
+            if (matchedShortcut != null && matchedShortcut.actionParameter.isNotBlank()) {
+                return@withContext parseInternal(matchedShortcut.actionParameter, depth + 1)
+            }
+        }
+
         // 1. Emergency
-        if (input.contains("emergency") || input.contains("police") || input.contains("ambulance") || input.contains("sos")) {
+        if (input.contains("emergency") || input.contains("police") || input.contains("ambulance") || Regex("""\bsos\b""").containsMatchIn(input)) {
             val emergencyNumber = repository.userSettings.value.emergencyContactNumber
             val success = callController.makeCall(emergencyNumber.ifBlank { "911" })
             return@withContext CommandExecutionResult(
                 category = CommandCategory.EMERGENCY,
                 summary = "Emergency SOS Triggered",
-                spokenResponse = "Emergency protocol activated. Calling emergency contacts immediately.",
+                spokenResponse = "Emergency protocol activated. Calling emergency contact immediately.",
                 isSuccess = success
             )
         }
@@ -78,7 +96,7 @@ class VoiceCommandParser(
                         spokenResponse = "Calling ${contact.name}",
                         isSuccess = success
                     )
-                } else if (targetName.all { it.isDigit() || it == '+' || it == ' ' }) {
+                } else if (targetName.all { it.isDigit() || it == '+' || it == ' ' || it == '-' }) {
                     val success = callController.makeCall(targetName)
                     return@withContext CommandExecutionResult(
                         category = CommandCategory.CALL,
@@ -98,11 +116,11 @@ class VoiceCommandParser(
         }
 
         // 3. SMS Message
-        if (input.contains("send message") || input.contains("send sms") || input.contains("text ")) {
+        if (input.contains("send message") || input.contains("send sms") || input.startsWith("text ")) {
             val targetName = input.replace("send message to", "")
                 .replace("send sms to", "")
                 .replace("text to", "")
-                .replace("text", "").trim()
+                .replace("text ", "").trim()
 
             val matches = callController.searchContacts(targetName)
             val number = if (matches.isNotEmpty()) matches.first().phoneNumber else targetName
@@ -112,7 +130,7 @@ class VoiceCommandParser(
             return@withContext CommandExecutionResult(
                 category = CommandCategory.SMS,
                 summary = "SMS to $name",
-                spokenResponse = "Opening SMS compose for $name",
+                spokenResponse = if (success) "Opening SMS compose for $name" else "No SMS app available on this device",
                 isSuccess = success
             )
         }
@@ -123,22 +141,22 @@ class VoiceCommandParser(
             val target = input.replace("message", "").replace("call", "").replace("on whatsapp", "").replace("open whatsapp", "").replace("whatsapp", "").trim()
 
             if (target.isBlank()) {
-                val success = appLauncher.launchAppByName("whatsapp").first
+                val (success, msg) = appLauncher.launchAppByName("whatsapp")
                 return@withContext CommandExecutionResult(
                     category = CommandCategory.WHATSAPP,
                     summary = "Open WhatsApp",
-                    spokenResponse = "Opening WhatsApp",
+                    spokenResponse = if (success) "Opening WhatsApp" else msg,
                     isSuccess = success
                 )
             } else {
                 val matches = callController.searchContacts(target)
                 val name = if (matches.isNotEmpty()) matches.first().name else target
-                val success = appLauncher.launchAppByName("whatsapp").first
+                val (success, msg) = appLauncher.launchAppByName("whatsapp")
                 val actionType = if (isCall) "WhatsApp calling" else "Messaging on WhatsApp"
                 return@withContext CommandExecutionResult(
                     category = CommandCategory.WHATSAPP,
                     summary = "$actionType $name",
-                    spokenResponse = "$actionType $name",
+                    spokenResponse = if (success) "$actionType $name" else msg,
                     isSuccess = success
                 )
             }
@@ -146,7 +164,9 @@ class VoiceCommandParser(
 
         // 5. Music Control
         if (input.contains("music") || input.contains("song") || input.contains("playlist") ||
-            input.contains("pause") || input.contains("resume") || input.contains("next") || input.contains("previous") || input.contains("volume")) {
+            input.contains("pause") || input.contains("resume") || input.contains("next track") ||
+            input.contains("next song") || input.contains("previous track") || input.contains("previous song") ||
+            input.contains("volume")) {
 
             return@withContext when {
                 input.contains("pause") -> {
@@ -192,11 +212,12 @@ class VoiceCommandParser(
         if (input.contains("flashlight") || input.contains("torch")) {
             val turnOn = !input.contains("off")
             val resp = flashlightController.toggleFlashlight(turnOn)
+            val succeeded = !resp.startsWith("No camera") && !resp.startsWith("Unable")
             return@withContext CommandExecutionResult(
                 category = CommandCategory.FLASHLIGHT,
                 summary = if (turnOn) "Turn On Flashlight" else "Turn Off Flashlight",
                 spokenResponse = resp,
-                isSuccess = true
+                isSuccess = succeeded
             )
         }
 
@@ -218,12 +239,31 @@ class VoiceCommandParser(
             return@withContext CommandExecutionResult(CommandCategory.BATTERY, "Battery Status", resp, true)
         }
 
-        // 8. Time & Date
-        if (input.contains("time") || input.contains("date") || input.contains("day")) {
+        // 8. Alarm & Timer (before Time/Date so "alarm for 7" doesn't hit Time)
+        if (input.contains("alarm")) {
+            return@withContext if (input.contains("show")) {
+                val resp = alarmTimerController.showAlarms()
+                CommandExecutionResult(CommandCategory.ALARM, "Show Alarms", resp, true)
+            } else {
+                val (hour, minute) = parseAlarmTime(input)
+                val resp = alarmTimerController.setAlarm(hour, minute, "Voice Assistant Alarm")
+                CommandExecutionResult(CommandCategory.ALARM, "Set Alarm ${String.format(Locale.US, "%02d:%02d", hour, minute)}", resp, true)
+            }
+        }
+        if (input.contains("timer")) {
+            val seconds = parseTimerDurationSeconds(input)
+            val resp = alarmTimerController.startTimer(seconds, "Voice Timer")
+            val label = if (seconds >= 60) "${seconds / 60} Min Timer" else "$seconds Sec Timer"
+            return@withContext CommandExecutionResult(CommandCategory.TIMER, "Start $label", resp, true)
+        }
+
+        // 9. Time & Date (word-boundary matched to prevent false positives)
+        val timeDateRegex = Regex("""\b(what time|current time|time is it|tell me the time|what date|today's date|what day|current date)\b""")
+        if (timeDateRegex.containsMatchIn(input) || input == "time" || input == "date") {
             val timeStr = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
             val dateStr = SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.getDefault()).format(Date())
             val resp = if (input.contains("date") || input.contains("day")) {
-                "Today is $dateStr and current time is $timeStr."
+                "Today is $dateStr and the current time is $timeStr."
             } else {
                 "The time is $timeStr."
             }
@@ -235,18 +275,18 @@ class VoiceCommandParser(
             )
         }
 
-        // 9. Weather
+        // 10. Weather
         if (input.contains("weather") || input.contains("temperature")) {
             return@withContext CommandExecutionResult(
                 category = CommandCategory.WEATHER,
                 summary = "Weather Check",
-                spokenResponse = "No internet connection. Unable to fetch weather forecasts offline.",
+                spokenResponse = "Running in offline mode. Weather forecasts require an internet weather service.",
                 isSuccess = false
             )
         }
 
-        // 10. Camera
-        if (input.contains("camera") || input.contains("photo") || input.contains("selfie") || input.contains("video")) {
+        // 11. Camera
+        if (input.contains("camera") || input.contains("photo") || input.contains("selfie") || input.contains("record video")) {
             val isSelfie = input.contains("selfie")
             val isVideo = input.contains("video")
             val resp = cameraController.openCamera(isSelfie, isVideo)
@@ -254,23 +294,8 @@ class VoiceCommandParser(
                 category = CommandCategory.CAMERA,
                 summary = "Open Camera",
                 spokenResponse = resp,
-                isSuccess = true
+                isSuccess = !resp.startsWith("Unable")
             )
-        }
-
-        // 11. Alarm & Timer
-        if (input.contains("alarm")) {
-            return@withContext if (input.contains("show")) {
-                val resp = alarmTimerController.showAlarms()
-                CommandExecutionResult(CommandCategory.ALARM, "Show Alarms", resp, true)
-            } else {
-                val resp = alarmTimerController.setAlarm(7, 0, "Voice Assistant Alarm")
-                CommandExecutionResult(CommandCategory.ALARM, "Set Alarm", resp, true)
-            }
-        }
-        if (input.contains("timer")) {
-            val resp = alarmTimerController.startTimer(600, "Voice Timer")
-            return@withContext CommandExecutionResult(CommandCategory.TIMER, "Start 10 Min Timer", resp, true)
         }
 
         // 12. Navigation
@@ -281,7 +306,7 @@ class VoiceCommandParser(
                 category = CommandCategory.NAVIGATION,
                 summary = "Navigation",
                 spokenResponse = resp,
-                isSuccess = true
+                isSuccess = !resp.contains("not available")
             )
         }
 
@@ -298,14 +323,17 @@ class VoiceCommandParser(
 
         // 14. Take Note
         if (input.contains("note") || input.contains("remember") || input.contains("shopping list")) {
-            val noteContent = rawInput.replace("take a note", "")
-                .replace("take note", "")
-                .replace("remember this", "")
-                .replace("remember", "").trim()
+            val noteContent = rawInput
+                .replace(Regex("(?i)take a note|take note|remember this|remember|add to shopping list"), "")
+                .trim()
 
             if (noteContent.isNotBlank()) {
                 val category = if (input.contains("shopping")) "Shopping List" else "Voice Memory"
-                repository.addNote(title = "Note - ${SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date())}", content = noteContent, category = category)
+                repository.addNote(
+                    title = "Note - ${SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date())}",
+                    content = noteContent,
+                    category = category
+                )
                 return@withContext CommandExecutionResult(
                     category = CommandCategory.NOTES,
                     summary = "Saved Note",
@@ -317,7 +345,7 @@ class VoiceCommandParser(
 
         // 15. Launch Any App
         if (input.startsWith("open ") || input.startsWith("launch ")) {
-            val appName = input.replace("open ", "").replace("launch ", "").trim()
+            val appName = input.replaceFirst("open ", "").replaceFirst("launch ", "").trim()
             val (success, message) = appLauncher.launchAppByName(appName)
             return@withContext CommandExecutionResult(
                 category = CommandCategory.LAUNCH_APP,
@@ -327,13 +355,49 @@ class VoiceCommandParser(
             )
         }
 
-        // 16. Smart Conversation / AI Chat Fallback
+        // 16. Smart Conversation / Offline Chat Fallback
         val chatResp = OfflineAiChatEngine.getOfflineChatResponse(rawInput)
         return@withContext CommandExecutionResult(
             category = CommandCategory.AI_CHAT,
-            summary = "Offline AI Chat Response",
+            summary = "Offline Chat Response",
             spokenResponse = chatResp,
             isSuccess = true
         )
+    }
+
+    private fun parseAlarmTime(input: String): Pair<Int, Int> {
+        val regex = Regex("""(\d{1,2})(?:[:\s](\d{2}))?\s*(am|pm)?""")
+        val match = regex.find(input)
+        if (match != null) {
+            var hour = match.groupValues[1].toIntOrNull() ?: 7
+            val minute = match.groupValues[2].toIntOrNull()?.coerceIn(0, 59) ?: 0
+            val amPm = match.groupValues[3]
+            if (amPm == "pm" && hour in 1..11) hour += 12
+            if (amPm == "am" && hour == 12) hour = 0
+            return Pair(hour.coerceIn(0, 23), minute)
+        }
+        return Pair(7, 0)
+    }
+
+    private fun parseTimerDurationSeconds(input: String): Int {
+        val minMatch = Regex("""(\d+)\s*(minute|min)""").find(input)
+        if (minMatch != null) {
+            val mins = minMatch.groupValues[1].toIntOrNull() ?: 10
+            return (mins.coerceIn(1, 720)) * 60
+        }
+        val secMatch = Regex("""(\d+)\s*(second|sec)""").find(input)
+        if (secMatch != null) {
+            return (secMatch.groupValues[1].toIntOrNull() ?: 60).coerceIn(1, 3600)
+        }
+        val hrMatch = Regex("""(\d+)\s*(hour|hr)""").find(input)
+        if (hrMatch != null) {
+            val hrs = hrMatch.groupValues[1].toIntOrNull() ?: 1
+            return (hrs.coerceIn(1, 12)) * 3600
+        }
+        return 600
+    }
+
+    fun release() {
+        musicController.release()
     }
 }

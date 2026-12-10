@@ -71,6 +71,8 @@ class AssistantRepository(private val context: Context) {
     val enabledShortcuts: Flow<List<VoiceShortcutEntity>> = shortcutDao.getEnabledShortcuts()
     val allShortcuts: Flow<List<VoiceShortcutEntity>> = shortcutDao.getAllShortcuts()
 
+    suspend fun getEnabledShortcutsList(): List<VoiceShortcutEntity> = shortcutDao.getEnabledShortcutsList()
+
     suspend fun addShortcut(triggerPhrase: String, actionType: String, parameter: String) {
         shortcutDao.insertShortcut(VoiceShortcutEntity(triggerPhrase = triggerPhrase, actionType = actionType, actionParameter = parameter))
     }

@@ -11,7 +11,7 @@ object MathEvaluator {
             .replace("subtracted by", "-")
             .replace("times", "*")
             .replace("multiplied by", "*")
-            .replace("x", "*")
+            .replace(Regex("""(?<=\d)\s*x\s*(?=\d)"""), " * ")
             .replace("divided by", "/")
             .replace("over", "/")
             .replace("square root of", "sqrt")

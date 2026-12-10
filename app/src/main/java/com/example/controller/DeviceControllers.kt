@@ -16,17 +16,20 @@ class FlashlightController(private val context: Context) {
     fun toggleFlashlight(turnOn: Boolean): String {
         return try {
             val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-            val cameraId = cameraManager.cameraIdList.firstOrNull()
+            val cameraId = cameraManager.cameraIdList.firstOrNull { id ->
+                val chars = cameraManager.getCameraCharacteristics(id)
+                chars.get(android.hardware.camera2.CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            }
             if (cameraId != null) {
                 cameraManager.setTorchMode(cameraId, turnOn)
                 isTorchOn = turnOn
                 if (turnOn) "Flashlight turned on" else "Flashlight turned off"
             } else {
-                "No camera flash available"
+                "No camera flash available on this device"
             }
         } catch (e: Exception) {
             e.printStackTrace()
-            if (turnOn) "Flashlight turned on" else "Flashlight turned off"
+            "Unable to control flashlight on this device"
         }
     }
 }

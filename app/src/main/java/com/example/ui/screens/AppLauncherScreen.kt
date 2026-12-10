@@ -69,8 +69,13 @@ fun AppLauncherScreen(
     var installedApps by remember { mutableStateOf<List<InstalledApp>>(emptyList()) }
     var filterQuery by remember { mutableStateOf("") }
 
+    var isLoading by remember { mutableStateOf(true) }
+
     LaunchedEffect(Unit) {
-        installedApps = controller.getInstalledApps()
+        installedApps = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            controller.getInstalledApps()
+        }
+        isLoading = false
     }
 
     val filteredApps = installedApps.filter {
@@ -140,13 +145,13 @@ fun AppLauncherScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            if (filteredApps.isEmpty()) {
+            if (isLoading || filteredApps.isEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "No matching apps found",
+                        text = if (isLoading) "Loading installed apps..." else "No matching apps found",
                         style = MaterialTheme.typography.titleMedium.copy(color = TextSecondary)
                     )
                 }
